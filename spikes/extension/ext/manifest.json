@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Anti Gaming link test (throwaway)",
+  "version": "0.0.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxI64NbqlSoPYDK/3EZ2qPf2VU7WDUgZa2ii34IdhLitPHBudDdkf0AkqtTj5H1CgNpryBMhnPW3qjppQgLG/8tuChyv5Kmx9niQc2qMsuW8im7n6moVwHFb92RSY8P8p+bMcxbGjOitUh6F3cdPKhhcinC/D3zGBlO52j1nAV7yjNlNLppW9wT77bXRZsnYYxeoGx73jYXCmCq747w35Jga6gVyooXNqAflXZdXn9kbd5puPh8sd26oCYFTcXa7TOId8dr1Wp7qdU5EiqiCyoWB4eF1FibRv6Ii88oQAhBROAPN14ecoRTSjikbpQ5MvCTocbQUl+vyWyRt/l5dDXQIDAQAB",
+  "browser_specific_settings": { "gecko": { "id": "spike@antigaming.local", "strict_min_version": "121.0" } },
+  "permissions": ["nativeMessaging"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": { "default_title": "Run the test again" },
+  "background": { "service_worker": "background.js", "scripts": ["test.js", "background.js"] }
+}
