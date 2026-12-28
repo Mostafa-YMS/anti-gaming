@@ -1,0 +1,355 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::Duration,
+};
+
+use jiff::{
+    Timestamp,
+    civil::{Date, Weekday},
+    tz::TimeZone,
+};
+
+use crate::{
+    calendar::{date_in_week, day_of, days_after, start_of, week_of},
+    day::{AppId, Day, Owed},
+    limit::DailyLimit,
+};
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const REMINDER: Duration = Duration::from_secs(30 * 60);
+const SAVE_WARNING: Duration = Duration::from_secs(5 * 60);
+
+/// What was in front during a stretch of time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Playing {
+    Nothing,
+    /// At least one clear game, even if unsure apps were in use too.
+    Game,
+    /// Only apps the detection is unsure about.
+    Unsure(BTreeSet<AppId>),
+}
+
+/// Something to tell the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// 30 minutes are left.
+    HalfHourLeft,
+    /// 5 minutes or less are left, so it is time to save the game.
+    SaveNow,
+    /// Clear games close now, and stay blocked until the next day.
+    TimeUp,
+    /// This many whole hours were played on the free day.
+    FreeDayHours(u64),
+}
+
+/// Why a day cannot become this week's free day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreeDayError {
+    /// More than the limit was already played on this week's free day.
+    Locked,
+    /// Today's time is already used up.
+    TodayIsUsedUp,
+    /// That day of the week has passed.
+    Passed,
+}
+
+impl fmt::Display for FreeDayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Locked => "this week's free day is already used",
+            Self::TodayIsUsedUp => "today's time is already used up",
+            Self::Passed => "that day has passed",
+        })
+    }
+}
+
+impl std::error::Error for FreeDayError {}
+
+/// Everything the rules remember.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeRules {
+    zone: TimeZone,
+    limit: DailyLimit,
+    /// The free day picked in each week, by the Saturday the week starts on.
+    /// A week without a pick uses the last one before it.
+    free_days: BTreeMap<Date, Weekday>,
+    /// Days with the computer on, oldest first. The last one is `today`.
+    past: Vec<Day>,
+    today: Day,
+    /// What was owed when the oldest day here began.
+    owed_at_start: Owed,
+    /// The newest day an online check has confirmed.
+    confirmed: Option<Date>,
+}
+
+impl TimeRules {
+    /// Starts the rules at setup, with no free day picked yet.
+    pub fn new(now: Timestamp, zone: TimeZone, limit: DailyLimit) -> Self {
+        Self {
+            today: Day::new(day_of(now, &zone), limit),
+            zone,
+            limit,
+            free_days: BTreeMap::new(),
+            past: Vec::new(),
+            owed_at_start: Owed::default(),
+            confirmed: None,
+        }
+    }
+
+    /// The current day. It changes at 7:00 AM, not at midnight.
+    pub fn today(&self) -> Date {
+        self.today.date
+    }
+
+    pub fn limit(&self) -> DailyLimit {
+        self.limit
+    }
+
+    /// Play counted today, in clear games and unsure apps together.
+    pub fn played_today(&self) -> Duration {
+        self.today.played()
+    }
+
+    /// Play left today. `None` means today is the free day, with no limit.
+    pub fn time_left(&self) -> Option<Duration> {
+        (!self.is_free(self.today())).then(|| self.today.left(self.owed_on(self.today())))
+    }
+
+    /// Whether clear games have to be closed. Unsure apps never are.
+    pub fn games_are_blocked(&self) -> bool {
+        self.time_left() == Some(Duration::ZERO)
+    }
+
+    /// The date of this week's free day, if one was ever picked.
+    pub fn free_day(&self) -> Option<Date> {
+        self.free_day_in(week_of(self.today()))
+    }
+
+    /// Counts one short stretch of time that just ended.
+    ///
+    /// `now` is the date and time. `elapsed` comes from the computer's uptime,
+    /// without sleep, so changing the date cannot change how much was played.
+    pub fn advance(&mut self, now: Timestamp, elapsed: Duration, playing: &Playing) -> Vec<Notice> {
+        let day = day_of(now, &self.zone);
+        // The day never goes back here, even if the clock does. Only an online
+        // check can do that.
+        if day <= self.today() {
+            return self.count(elapsed, playing).into_iter().collect();
+        }
+
+        let since_seven = now.duration_since(start_of(day, &self.zone));
+        let in_new_day = elapsed.min(since_seven.unsigned_abs());
+        let before = self.count(elapsed - in_new_day, playing);
+        self.start_day(day);
+        let after = self.count(in_new_day, playing);
+        before.into_iter().chain(after).collect()
+    }
+
+    /// Lowers the limit at once. If less than five minutes would be left, the
+    /// day keeps up to five, to save the game.
+    ///
+    /// Gives `false` and changes nothing if this is not lower.
+    pub fn lower_limit(&mut self, limit: DailyLimit) -> (bool, Option<Notice>) {
+        if limit >= self.limit {
+            return (false, None);
+        }
+        let notice = self.noticing(|rules| {
+            let owed = rules.owed_on(rules.today());
+            rules.limit = limit;
+            rules.today.lower_limit(limit, SAVE_WARNING, owed);
+        });
+        (true, notice)
+    }
+
+    /// Picks this week's free day. Later weeks repeat it.
+    pub fn pick_free_day(&mut self, weekday: Weekday) -> Result<(), FreeDayError> {
+        let today = self.today();
+        let week = week_of(today);
+        let new = date_in_week(week, weekday);
+        let old = self.free_day();
+
+        if old == Some(new) {
+            return Ok(());
+        }
+        if old.is_some_and(|date| self.played_over_limit(date)) {
+            return Err(FreeDayError::Locked);
+        }
+        if new < today {
+            return Err(FreeDayError::Passed);
+        }
+        // A day with nothing played is not used up, even with a limit of 0.
+        if new == today && self.games_are_blocked() && !self.played_today().is_zero() {
+            return Err(FreeDayError::TodayIsUsedUp);
+        }
+        self.free_days.insert(week, weekday);
+        Ok(())
+    }
+
+    /// An online check says this app is not a game. Its time today is given
+    /// back, and whatever is still owed for it is cancelled.
+    pub fn clear_app(&mut self, app: &AppId) {
+        for day in self.past.iter_mut().chain([&mut self.today]) {
+            day.clear_app(app);
+        }
+    }
+
+    /// Corrects the day with the real time from an online check.
+    pub fn check_date(&mut self, real: Timestamp) {
+        let real_day = day_of(real, &self.zone);
+        if real_day > self.today() {
+            self.start_day(real_day);
+        } else {
+            // A confirmed day stays, for example after a time zone change.
+            self.go_back_to(self.confirmed.map_or(real_day, |day| day.max(real_day)));
+        }
+        self.confirmed = Some(self.today());
+        self.forget_old_days();
+    }
+
+    /// The clock was ahead. Play from the later dates belongs to `date`.
+    fn go_back_to(&mut self, date: Date) {
+        if date >= self.today() {
+            return;
+        }
+        let keep = self.past.partition_point(|day| day.date < date);
+        let mut later = self.past.split_off(keep);
+        later.push(std::mem::replace(
+            &mut self.today,
+            Day::new(date, self.limit),
+        ));
+        let owed = self.owed_on(date);
+        let owed_if_normal = (!self.is_free(date)).then_some(owed);
+
+        for mut day in later {
+            if day.date == date {
+                // The limit may have changed on one of the later dates.
+                if self.limit < day.limit {
+                    day.lower_limit(self.limit, Duration::ZERO, owed);
+                }
+                day.limit = self.limit;
+                self.today = day;
+            } else {
+                self.today.absorb(day, owed_if_normal);
+            }
+        }
+    }
+
+    fn start_day(&mut self, date: Date) {
+        let finished = std::mem::replace(&mut self.today, Day::new(date, self.limit));
+        self.past.push(finished);
+    }
+
+    fn count(&mut self, time: Duration, playing: &Playing) -> Option<Notice> {
+        self.noticing(|rules| match playing {
+            Playing::Nothing => {}
+            Playing::Game => {
+                // A game takes a few seconds to close. They are not counted.
+                let left = rules.time_left().unwrap_or(Duration::MAX);
+                rules.today.add_games(time.min(left));
+            }
+            Playing::Unsure(apps) => rules.today.add_unsure(apps.clone(), time),
+        })
+    }
+
+    /// Runs a change, and tells what the user should hear about it.
+    fn noticing(&mut self, change: impl FnOnce(&mut Self)) -> Option<Notice> {
+        let hours = |rules: &Self| rules.played_today().as_secs() / HOUR.as_secs();
+        let left_before = self.time_left().unwrap_or(Duration::MAX);
+        let hours_before = hours(self);
+        change(self);
+
+        let Some(left) = self.time_left() else {
+            return (hours(self) > hours_before).then(|| Notice::FreeDayHours(hours(self)));
+        };
+        // The most urgent one wins if the time passed several at once.
+        [
+            (Duration::ZERO, Notice::TimeUp),
+            (SAVE_WARNING, Notice::SaveNow),
+            (REMINDER, Notice::HalfHourLeft),
+        ]
+        .into_iter()
+        .find(|(mark, _)| left_before > *mark && left <= *mark)
+        .map(|(_, notice)| notice)
+    }
+
+    fn free_day_in(&self, week: Date) -> Option<Date> {
+        let (_, weekday) = self.free_days.range(..=week).next_back()?;
+        Some(date_in_week(week, *weekday))
+    }
+
+    fn is_free(&self, date: Date) -> bool {
+        self.free_day_in(week_of(date)) == Some(date)
+    }
+
+    fn played_over_limit(&self, date: Date) -> bool {
+        self.days()
+            .any(|day| day.date == date && day.played() > day.limit.duration())
+    }
+
+    fn days(&self) -> impl Iterator<Item = &Day> {
+        self.past.iter().chain([&self.today])
+    }
+
+    /// What is owed when `date` begins, worked out from the days before it.
+    ///
+    /// Nothing owed is stored as a running total. Correcting an older day, or
+    /// clearing an app, then corrects every day after it too.
+    fn owed_on(&self, date: Date) -> Owed {
+        let mut owed = self.owed_at_start;
+        let mut next: Option<(Date, DailyLimit)> = None;
+
+        for day in self.days().take_while(|day| day.date < date) {
+            if let Some((from, limit)) = next {
+                owed = self.owed_after_days_off(owed, from, day.date, limit);
+            }
+            if !self.is_free(day.date) {
+                owed = day.owed_after(owed);
+            }
+            next = Some((days_after(day.date, 1), day.limit));
+        }
+        match next {
+            Some((from, limit)) => self.owed_after_days_off(owed, from, date, limit),
+            None => owed,
+        }
+    }
+
+    /// Days with the computer off lose their hour like any unused day, so they
+    /// pay back what is owed too.
+    fn owed_after_days_off(
+        &self,
+        mut owed: Owed,
+        mut date: Date,
+        until: Date,
+        limit: DailyLimit,
+    ) -> Owed {
+        while date < until && !owed.is_zero() {
+            if !self.is_free(date) {
+                let (_, still_owed) = owed.pay_from(limit.duration());
+                if still_owed == owed {
+                    break; // A limit of 0 never pays anything back.
+                }
+                owed = still_owed;
+            }
+            date = days_after(date, 1);
+        }
+        owed
+    }
+
+    /// Drops confirmed days that no rule can look at again.
+    fn forget_old_days(&mut self) {
+        // Last week stays, because what an unsure app owes from Friday can
+        // still be cancelled in the new week.
+        let oldest = days_after(week_of(self.today()), -7);
+        let drop = self.past.partition_point(|day| day.date < oldest);
+        if drop > 0 {
+            let first_kept = self.past.get(drop).unwrap_or(&self.today).date;
+            self.owed_at_start = self.owed_on(first_kept);
+            self.past.drain(..drop);
+        }
+        if let Some(last) = self.free_days.range(..=oldest).next_back() {
+            let last = *last.0;
+            self.free_days.retain(|week, _| *week >= last);
+        }
+    }
+}

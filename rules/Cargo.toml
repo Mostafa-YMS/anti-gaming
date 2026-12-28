@@ -1,0 +1,16 @@
+[package]
+name = "anti-gaming-rules"
+description = "The time rules: the daily hour, the 7:00 AM reset, the free day and the 24-hour wait"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anti-gaming-shared.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
