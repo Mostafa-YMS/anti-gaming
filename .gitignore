@@ -1,2 +1,14 @@
+# Build output and installed packages
+target/
+node_modules/
+dist/
+.output/
+.wxt/
+*.tsbuildinfo
+app/src-tauri/gen/
+test-results/
+playwright-report/
+
+# Step 1 tests
 spikes/*.zip
 __pycache__/

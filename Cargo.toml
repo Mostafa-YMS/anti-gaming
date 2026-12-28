@@ -1,0 +1,22 @@
+# A Cargo workspace is like npm workspaces: several packages ("crates") that
+# share one lock file and one build folder.
+[workspace]
+members = ["shared", "service", "app/src-tauri"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anti-gaming-shared = { path = "shared" }
+
+[workspace.lints.rust]
+# Code that skips Rust's memory checks. Needed only for some system calls, so
+# each place that uses it has to allow it by name.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# unwrap() crashes the program on an error. The service must keep running.
+unwrap_used = "deny"
