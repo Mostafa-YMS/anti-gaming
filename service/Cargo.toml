@@ -1,0 +1,12 @@
+[package]
+name = "anti-gaming-service"
+description = "Background service that owns the clock and closes games"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anti-gaming-shared.workspace = true
+
+[lints]
+workspace = true

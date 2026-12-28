@@ -1,0 +1,4 @@
+# rustup reads this file and installs this exact version on every computer.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
