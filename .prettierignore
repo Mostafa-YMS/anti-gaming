@@ -1,7 +1,0 @@
-target/
-dist/
-.output/
-.wxt/
-app/src-tauri/gen/
-package-lock.json
-spikes/

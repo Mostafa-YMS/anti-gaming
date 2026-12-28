@@ -1,34 +1,31 @@
 {
   "name": "anti-gaming",
   "private": true,
-  "type": "module",
-  "engines": {
-    "node": ">=22.12.0"
-  },
   "workspaces": [
     "app",
     "extension"
   ],
+  "type": "module",
   "scripts": {
     "app": "npm run dev -w app",
     "extension": "npm run dev -w extension",
-    "format": "prettier --write . && cargo fmt --all",
-    "check": "prettier --check . && eslint . && npm run typecheck --workspaces",
+    "format": "oxfmt && cargo fmt --all",
+    "check": "oxfmt --check && npm run typecheck --workspaces && oxlint",
     "check:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings",
     "test": "vitest run",
     "test:rust": "cargo test --workspace --locked",
     "test:browser": "npm run build -w extension && playwright test -c extension"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.8",
-    "eslint": "^10.17.0",
-    "eslint-config-prettier": "^10.2.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "prettier": "^3.10.3",
-    "typescript": "~6.0.3",
-    "typescript-eslint": "^8.78.0",
+    "oxfmt": "0.85.0",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "typescript": "^7.1.2",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }

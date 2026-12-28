@@ -11,9 +11,7 @@ afterEach(() => {
 test("shows the limit that Rust sends", async () => {
   mockIPC((command) => (command === "max_daily_minutes" ? 60 : undefined));
   render(<App />);
-  expect(
-    await screen.findByText("At most 60 minutes of games a day."),
-  ).toBeTruthy();
+  expect(await screen.findByText("At most 60 minutes of games a day.")).toBeTruthy();
 });
 
 test("says so when Rust does not answer", async () => {
