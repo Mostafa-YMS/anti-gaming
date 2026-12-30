@@ -14,6 +14,7 @@ use crate::{
     calendar::{date_in_week, day_of, days_after, start_of, week_of},
     day::{AppId, Day, Owed},
     limit::DailyLimit,
+    wait::Wait,
 };
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -33,7 +34,7 @@ pub enum Playing {
 /// Something to tell the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
-    /// 30 minutes are left.
+    /// 30 minutes or less are left.
     HalfHourLeft,
     /// 5 minutes or less are left, so it is time to save the game.
     SaveNow,
@@ -81,6 +82,12 @@ pub struct TimeRules {
     owed_at_start: Owed,
     /// The newest day an online check has confirmed.
     confirmed: Option<Date>,
+    /// The latest moment seen, so a clock moved back cannot shorten a wait.
+    latest: Timestamp,
+    limit_raise: Option<Wait<DailyLimit>>,
+    zone_change: Option<Wait<TimeZone>>,
+    /// Whether a clear game is open, even in the background.
+    game_open: bool,
 }
 
 impl TimeRules {
@@ -94,6 +101,10 @@ impl TimeRules {
             past: Vec::new(),
             owed_at_start: Owed::default(),
             confirmed: None,
+            latest: now,
+            limit_raise: None,
+            zone_change: None,
+            game_open: false,
         }
     }
 
@@ -111,14 +122,23 @@ impl TimeRules {
         self.today.played()
     }
 
-    /// Play left today. `None` means today is the free day, with no limit.
+    /// Play left today for a game that is already open. `None` means today is
+    /// the free day, with no limit.
     pub fn time_left(&self) -> Option<Duration> {
-        (!self.is_free(self.today())).then(|| self.today.left(self.owed_on(self.today())))
+        let owed = self.owed_unless_free(self.today())?;
+        Some(self.today.left_in_open_game(owed))
     }
 
     /// Whether clear games have to be closed. Unsure apps never are.
     pub fn games_are_blocked(&self) -> bool {
         self.time_left() == Some(Duration::ZERO)
+    }
+
+    /// Whether another game may open. During the save warning of a sudden end,
+    /// the open game goes on but no other one can start.
+    pub fn can_start_game(&self) -> bool {
+        self.owed_unless_free(self.today())
+            .is_none_or(|owed| !self.today.left(owed).is_zero())
     }
 
     /// The date of this week's free day, if one was ever picked.
@@ -128,49 +148,96 @@ impl TimeRules {
 
     /// Counts one short stretch of time that just ended.
     ///
-    /// `now` is the date and time. `elapsed` comes from the computer's uptime,
-    /// without sleep, so changing the date cannot change how much was played.
-    pub fn advance(&mut self, now: Timestamp, elapsed: Duration, playing: &Playing) -> Vec<Notice> {
+    /// - `now` is the date and time.
+    /// - `elapsed` comes from the computer's uptime, without sleep, so changing
+    ///   the date cannot change how much was played.
+    /// - `game_open` says if a clear game is open now, even in the background.
+    pub fn advance(
+        &mut self,
+        now: Timestamp,
+        elapsed: Duration,
+        playing: &Playing,
+        game_open: bool,
+    ) -> Vec<Notice> {
+        self.latest = self.latest.max(now);
+        self.game_open = game_open;
+
         let day = day_of(now, &self.zone);
+        let mut notices = Vec::new();
         // The day never goes back here, even if the clock does. Only an online
         // check can do that.
-        if day <= self.today() {
-            return self.count(elapsed, playing).into_iter().collect();
+        if day > self.today() {
+            let since_seven = now.duration_since(start_of(day, &self.zone));
+            let in_new_day = elapsed.min(since_seven.unsigned_abs());
+            notices.extend(self.count(elapsed - in_new_day, playing));
+            notices.extend(self.with_save_warning(|rules| rules.start_day(day)));
+            notices.extend(self.count(in_new_day, playing));
+        } else {
+            notices.extend(self.count(elapsed, playing));
         }
-
-        let since_seven = now.duration_since(start_of(day, &self.zone));
-        let in_new_day = elapsed.min(since_seven.unsigned_abs());
-        let before = self.count(elapsed - in_new_day, playing);
-        self.start_day(day);
-        let after = self.count(in_new_day, playing);
-        before.into_iter().chain(after).collect()
+        if !game_open {
+            self.today.stop_saving();
+        }
+        notices
     }
 
-    /// Lowers the limit at once. If less than five minutes would be left, the
-    /// day keeps up to five, to save the game.
+    /// Asks for another daily limit.
     ///
-    /// Gives `false` and changes nothing if this is not lower.
-    pub fn lower_limit(&mut self, limit: DailyLimit) -> (bool, Option<Notice>) {
-        if limit >= self.limit {
-            return (false, None);
+    /// A lower one starts at once, and ends any wait to raise it. If less than
+    /// five minutes would be left, the day keeps up to five to save the game.
+    /// A higher one waits 24 hours.
+    pub fn set_limit(&mut self, limit: DailyLimit, now: Timestamp) -> Option<Notice> {
+        if limit > self.limit {
+            Wait::ask(&mut self.limit_raise, limit, now.max(self.latest));
+            return None;
         }
-        let notice = self.noticing(|rules| {
+        self.limit_raise = None;
+        if limit == self.limit {
+            return None;
+        }
+        self.noticing(|rules| {
             let owed = rules.owed_on(rules.today());
             rules.limit = limit;
             rules.today.lower_limit(limit, SAVE_WARNING, owed);
-        });
-        (true, notice)
+        })
+    }
+
+    /// The higher limit that is waiting to start.
+    pub fn limit_raise(&self) -> Option<&Wait<DailyLimit>> {
+        self.limit_raise.as_ref()
+    }
+
+    pub fn cancel_limit_raise(&mut self) {
+        self.limit_raise = None;
+    }
+
+    /// Asks for another time zone, which waits 24 hours.
+    pub fn set_zone(&mut self, zone: TimeZone, now: Timestamp) {
+        if zone == self.zone {
+            self.zone_change = None;
+        } else {
+            Wait::ask(&mut self.zone_change, zone, now.max(self.latest));
+        }
+    }
+
+    /// The time zone that is waiting to start.
+    pub fn zone_change(&self) -> Option<&Wait<TimeZone>> {
+        self.zone_change.as_ref()
+    }
+
+    pub fn cancel_zone_change(&mut self) {
+        self.zone_change = None;
     }
 
     /// Picks this week's free day. Later weeks repeat it.
-    pub fn pick_free_day(&mut self, weekday: Weekday) -> Result<(), FreeDayError> {
+    pub fn pick_free_day(&mut self, weekday: Weekday) -> Result<Option<Notice>, FreeDayError> {
         let today = self.today();
         let week = week_of(today);
         let new = date_in_week(week, weekday);
         let old = self.free_day();
 
         if old == Some(new) {
-            return Ok(());
+            return Ok(None);
         }
         if old.is_some_and(|date| self.played_over_limit(date)) {
             return Err(FreeDayError::Locked);
@@ -179,11 +246,12 @@ impl TimeRules {
             return Err(FreeDayError::Passed);
         }
         // A day with nothing played is not used up, even with a limit of 0.
-        if new == today && self.games_are_blocked() && !self.played_today().is_zero() {
+        if new == today && !self.can_start_game() && !self.played_today().is_zero() {
             return Err(FreeDayError::TodayIsUsedUp);
         }
-        self.free_days.insert(week, weekday);
-        Ok(())
+        Ok(self.with_save_warning(|rules| {
+            rules.free_days.insert(week, weekday);
+        }))
     }
 
     /// An online check says this app is not a game. Its time today is given
@@ -194,17 +262,45 @@ impl TimeRules {
         }
     }
 
-    /// Corrects the day with the real time from an online check.
-    pub fn check_date(&mut self, real: Timestamp) {
-        let real_day = day_of(real, &self.zone);
-        if real_day > self.today() {
-            self.start_day(real_day);
-        } else {
-            // A confirmed day stays, for example after a time zone change.
-            self.go_back_to(self.confirmed.map_or(real_day, |day| day.max(real_day)));
+    /// An online check says an unsure app is a game. From now on it is counted
+    /// as `Playing::Game`. If it is open and the hour is already over, it gets
+    /// a save warning before it closes.
+    pub fn app_is_a_game(&mut self, is_open: bool) -> Option<Notice> {
+        self.game_open |= is_open;
+        if !is_open || !self.games_are_blocked() {
+            return None;
         }
+        self.today.allow_saving(SAVE_WARNING);
+        Some(Notice::SaveNow)
+    }
+
+    /// Corrects the day with the real time from an online check, and starts
+    /// the changes that have waited 24 hours.
+    pub fn check_date(&mut self, real: Timestamp) -> Option<Notice> {
+        let notice = self.with_save_warning(|rules| {
+            let real_day = day_of(real, &rules.zone);
+            if real_day > rules.today() {
+                rules.start_day(real_day);
+            } else {
+                // A confirmed day stays, for example after a time zone change.
+                rules.go_back_to(rules.confirmed.map_or(real_day, |day| day.max(real_day)));
+            }
+            if let Some(limit) = Wait::finish(&mut rules.limit_raise, real) {
+                rules.limit = limit;
+                rules.today.limit = limit;
+            }
+            if let Some(zone) = Wait::finish(&mut rules.zone_change, real) {
+                rules.zone = zone;
+                let day = day_of(real, &rules.zone);
+                if day > rules.today() {
+                    rules.start_day(day);
+                }
+            }
+        });
+        self.latest = real;
         self.confirmed = Some(self.today());
         self.forget_old_days();
+        notice
     }
 
     /// The clock was ahead. Play from the later dates belongs to `date`.
@@ -219,7 +315,7 @@ impl TimeRules {
             Day::new(date, self.limit),
         ));
         let owed = self.owed_on(date);
-        let owed_if_normal = (!self.is_free(date)).then_some(owed);
+        let owed_if_normal = self.owed_unless_free(date);
 
         for mut day in later {
             if day.date == date {
@@ -236,7 +332,8 @@ impl TimeRules {
     }
 
     fn start_day(&mut self, date: Date) {
-        let finished = std::mem::replace(&mut self.today, Day::new(date, self.limit));
+        let mut finished = std::mem::replace(&mut self.today, Day::new(date, self.limit));
+        finished.stop_saving();
         self.past.push(finished);
     }
 
@@ -246,9 +343,27 @@ impl TimeRules {
             Playing::Game => {
                 // A game takes a few seconds to close. They are not counted.
                 let left = rules.time_left().unwrap_or(Duration::MAX);
-                rules.today.add_games(time.min(left));
+                let owed = rules.owed_unless_free(rules.today());
+                rules.today.add_games(time.min(left), owed);
             }
             Playing::Unsure(apps) => rules.today.add_unsure(apps.clone(), time),
+        })
+    }
+
+    /// Runs a change that can end the time suddenly. A game that is open keeps
+    /// up to five minutes, but never more than it had. They are owed later.
+    fn with_save_warning(&mut self, change: impl FnOnce(&mut Self)) -> Option<Notice> {
+        if !self.game_open {
+            change(self);
+            return None;
+        }
+        self.noticing(|rules| {
+            let had = rules.time_left().unwrap_or(Duration::MAX);
+            change(rules);
+            let to_save = had.min(SAVE_WARNING);
+            if rules.time_left().is_some_and(|left| left < to_save) {
+                rules.today.allow_saving(to_save);
+            }
         })
     }
 
@@ -280,6 +395,10 @@ impl TimeRules {
 
     fn is_free(&self, date: Date) -> bool {
         self.free_day_in(week_of(date)) == Some(date)
+    }
+
+    fn owed_unless_free(&self, date: Date) -> Option<Owed> {
+        (!self.is_free(date)).then(|| self.owed_on(date))
     }
 
     fn played_over_limit(&self, date: Date) -> bool {

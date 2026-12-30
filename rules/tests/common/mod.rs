@@ -45,9 +45,10 @@ pub fn rules_on(day: i64) -> TimeRules {
 /// Uses something for some minutes, at noon of a day.
 pub fn play(rules: &mut TimeRules, day: i64, minutes: u64, playing: &Playing) -> Vec<Notice> {
     // Opens the day first, so that all of the time lands in it.
-    rules.advance(at(day, 12, 0), Duration::ZERO, &Playing::Nothing);
+    let game_open = *playing == Playing::Game;
+    rules.advance(at(day, 12, 0), Duration::ZERO, &Playing::Nothing, game_open);
     (0..minutes)
-        .flat_map(|_| rules.advance(at(day, 12, 0), mins(1), playing))
+        .flat_map(|_| rules.advance(at(day, 12, 0), mins(1), playing, game_open))
         .collect()
 }
 
@@ -57,7 +58,7 @@ pub fn game(rules: &mut TimeRules, day: i64, minutes: u64) -> Vec<Notice> {
 
 /// The minutes left when a day begins. `None` on the free day.
 pub fn left_on(rules: &mut TimeRules, day: i64) -> Option<u64> {
-    rules.advance(at(day, 12, 0), Duration::ZERO, &Playing::Nothing);
+    rules.advance(at(day, 12, 0), Duration::ZERO, &Playing::Nothing, false);
     left(rules)
 }
 

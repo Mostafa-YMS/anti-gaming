@@ -8,7 +8,9 @@ mod calendar;
 mod day;
 mod limit;
 mod rules;
+mod wait;
 
 pub use day::AppId;
 pub use limit::DailyLimit;
 pub use rules::{FreeDayError, Notice, Playing, TimeRules};
+pub use wait::Wait;

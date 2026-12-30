@@ -41,7 +41,12 @@ fn step(days_ahead: std::ops::RangeInclusive<i64>) -> impl Strategy<Value = Step
 /// Plays in one long stretch, which is much faster than minute by minute.
 fn play_at_once(rules: &mut TimeRules, day: i64, minutes: u64, playing: &Playing) {
     left_on(rules, day);
-    rules.advance(at(day, 12, 0), mins(minutes), playing);
+    rules.advance(
+        at(day, 12, 0),
+        mins(minutes),
+        playing,
+        *playing == Playing::Game,
+    );
 }
 
 /// Does one step, and gives the minutes of games that were really played.
@@ -60,7 +65,8 @@ fn run(rules: &mut TimeRules, day: i64, step: &Step) -> u64 {
             play_at_once(rules, day, *minutes, &unsure("editor"));
         }
         Step::Lower(minutes) => {
-            rules.lower_limit(limit(*minutes));
+            let lower = limit(*minutes).min(rules.limit());
+            rules.set_limit(lower, at(day, 12, 0));
         }
         Step::FreeDay(weekday) => {
             // Many picks are refused, which is fine here.
@@ -106,6 +112,8 @@ proptest! {
                 games += run(&mut rules, day, &step);
             }
             rules.check_date(at(day, 23, 0));
+            // Also use up any time left to save.
+            games += run(&mut rules, day, &Step::Game { minutes: 10, days_ahead: 0 });
             day += 1;
         }
         while left_on(&mut rules, day) != Some(60) {
