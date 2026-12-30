@@ -8,6 +8,7 @@ mod calendar;
 mod day;
 mod limit;
 mod rules;
+mod saved;
 mod wait;
 
 pub use day::AppId;

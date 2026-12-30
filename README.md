@@ -10,6 +10,7 @@ A personal app that limits games to one hour a day on a computer with Windows an
 | `app`       | The window and the popups. The Rust side is in `src-tauri`          | Tauri, React, Tailwind |
 | `extension` | Tells the app which site is in front, in Chrome and Firefox         | WXT, TypeScript        |
 | `rules`     | The time rules. It never reads the clock or any file itself         | Rust                   |
+| `storage`   | Saves the history, and the signed file both systems share           | Rust, SQLite           |
 | `shared`    | Rust code that both the service and the app use                     | Rust                   |
 | `spikes`    | Small tests from before the build. Nothing in the app depends on it | Mixed                  |
 

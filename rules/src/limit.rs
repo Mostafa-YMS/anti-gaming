@@ -3,14 +3,16 @@
 use std::{fmt, time::Duration};
 
 use anti_gaming_shared::MAX_DAILY_MINUTES;
+use serde::{Deserialize, Serialize};
 
 const STEP: u32 = 5;
 
 /// How much play a normal day has.
 ///
 /// The number inside is private, so a limit that breaks the rules cannot be
-/// created anywhere else in the code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// created anywhere else in the code. Loading a saved one checks it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
 pub struct DailyLimit(u32);
 
 impl DailyLimit {
@@ -27,6 +29,20 @@ impl DailyLimit {
 
     pub(crate) fn duration(self) -> Duration {
         Duration::from_secs(u64::from(self.0) * 60)
+    }
+}
+
+impl TryFrom<u32> for DailyLimit {
+    type Error = String;
+
+    fn try_from(minutes: u32) -> Result<Self, String> {
+        Self::from_minutes(minutes).ok_or_else(|| format!("{minutes} minutes is not a valid limit"))
+    }
+}
+
+impl From<DailyLimit> for u32 {
+    fn from(limit: DailyLimit) -> u32 {
+        limit.0
     }
 }
 

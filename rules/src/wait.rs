@@ -1,11 +1,12 @@
 //! The 24-hour wait before a rule gets looser.
 
 use jiff::{Timestamp, ToSpan};
+use serde::{Deserialize, Serialize};
 
 /// A change that was asked for, but has not started yet.
 ///
 /// `T` is what will change, like a generic in TypeScript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait<T> {
     pub to: T,
     since: Timestamp,
@@ -33,6 +34,14 @@ impl<T: PartialEq> Wait<T> {
 }
 
 impl<T> Wait<T> {
+    /// The same wait, with the change written in another way.
+    pub(crate) fn map<U>(self, change: impl FnOnce(T) -> U) -> Wait<U> {
+        Wait {
+            to: change(self.to),
+            since: self.since,
+        }
+    }
+
     /// The earliest moment the change can start. It also needs an online check
     /// at or after this moment.
     pub fn ends_at(&self) -> Timestamp {

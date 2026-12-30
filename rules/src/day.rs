@@ -6,15 +6,16 @@ use std::{
 };
 
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 
-use crate::DailyLimit;
+use crate::{DailyLimit, saved};
 
 /// A name that stays the same for one app. Detection decides what it holds.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AppId(pub String);
 
 /// Play that comes off later days.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Owed {
     /// Games over the limit, from a wrong date or a save warning. Carries over
     /// until it is paid back.
@@ -42,13 +43,14 @@ impl Owed {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Day {
     pub(crate) date: Date,
     pub(crate) limit: DailyLimit,
     games: Duration,
     /// Time in unsure apps. Two apps can be used at once, so each stretch is
     /// kept under all the apps in it. It is given back once all are cleared.
+    #[serde(with = "saved::unsure")]
     unsure: BTreeMap<BTreeSet<AppId>, Duration>,
     /// Lowering the limit never turns earlier play into owed time. This is the
     /// play that was fine under the older limit, plus the save warning.
@@ -103,8 +105,12 @@ impl Day {
 
     /// Play left in a game that is already open.
     pub(crate) fn left_in_open_game(&self, owed: Owed) -> Duration {
-        self.left(owed)
-            .max(self.save_until.saturating_sub(self.played()))
+        self.left(owed).max(self.left_to_save())
+    }
+
+    /// Play left of a save warning.
+    pub(crate) fn left_to_save(&self) -> Duration {
+        self.save_until.saturating_sub(self.played())
     }
 
     pub(crate) fn allow_saving(&mut self, time: Duration) {
@@ -146,6 +152,25 @@ impl Day {
         for (apps, time) in later.unsure {
             self.add_unsure(apps, time);
         }
+    }
+
+    /// The play on this day that `earlier`, an older copy of it, does not have.
+    pub(crate) fn since(&self, earlier: Option<&Day>) -> Day {
+        let mut new = self.clone();
+        if let Some(earlier) = earlier {
+            new.games = new.games.saturating_sub(earlier.games);
+            for (apps, time) in &mut new.unsure {
+                *time = time.saturating_sub(earlier.unsure.get(apps).copied().unwrap_or_default());
+            }
+            new.unsure.retain(|_, time| !time.is_zero());
+        }
+        new
+    }
+
+    /// Adds the play of the same day on the other system.
+    pub(crate) fn combine(&mut self, other: Day, owed: Option<Owed>) {
+        self.kept = self.kept.max(other.kept);
+        self.absorb(other, owed);
     }
 
     /// Gives back the time of an app that turned out not to be a game.

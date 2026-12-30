@@ -1,3 +1,5 @@
+mod combine;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -9,11 +11,13 @@ use jiff::{
     civil::{Date, Weekday},
     tz::TimeZone,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     calendar::{date_in_week, day_of, days_after, start_of, week_of},
     day::{AppId, Day, Owed},
     limit::DailyLimit,
+    saved,
     wait::Wait,
 };
 
@@ -69,14 +73,21 @@ impl fmt::Display for FreeDayError {
 impl std::error::Error for FreeDayError {}
 
 /// Everything the rules remember.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serde turns this into JSON and back, for the storage package. A field that
+/// is renamed or removed changes the saved file, so the storage package then
+/// needs a new format number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeRules {
+    #[serde(with = "jiff::fmt::serde::tz::required")]
     zone: TimeZone,
     limit: DailyLimit,
     /// Each default free day, by the Saturday it starts on. It stays until the
     /// next one starts.
+    #[serde(with = "saved::weekdays")]
     default_free_days: BTreeMap<Date, Weekday>,
     /// Free days picked for one week only, by the Saturday the week starts on.
+    #[serde(with = "saved::weekdays")]
     picked_free_days: BTreeMap<Date, Weekday>,
     /// Days with the computer on, oldest first. The last one is `today`.
     past: Vec<Day>,
@@ -88,8 +99,14 @@ pub struct TimeRules {
     /// The latest moment seen, so a clock moved back cannot shorten a wait.
     latest: Timestamp,
     limit_raise: Option<Wait<DailyLimit>>,
+    #[serde(with = "saved::zone_change")]
     zone_change: Option<Wait<TimeZone>>,
-    /// Whether a clear game is open, even in the background.
+    /// The day clear games are blocked on because the saved data could not be
+    /// trusted.
+    blocked: Option<Date>,
+    /// Whether a clear game is open, even in the background. Not saved, because
+    /// it is not true any more after a restart.
+    #[serde(skip)]
     game_open: bool,
 }
 
@@ -109,6 +126,7 @@ impl TimeRules {
             latest: now,
             limit_raise: None,
             zone_change: None,
+            blocked: None,
             game_open: false,
         }
     }
@@ -127,9 +145,23 @@ impl TimeRules {
         self.today.played()
     }
 
+    /// The newest day an online check has confirmed.
+    pub fn confirmed_day(&self) -> Option<Date> {
+        self.confirmed
+    }
+
+    /// Play counted on each day that is still remembered, on both systems
+    /// together. The oldest day comes first and today comes last.
+    pub fn played_by_day(&self) -> impl Iterator<Item = (Date, Duration)> {
+        self.days().map(|day| (day.date, day.played()))
+    }
+
     /// Play left today for a game that is already open. `None` means today is
     /// the free day, with no limit.
     pub fn time_left(&self) -> Option<Duration> {
+        if self.is_blocked_today() {
+            return Some(self.today.left_to_save());
+        }
         let owed = self.owed_unless_free(self.today())?;
         Some(self.today.left_in_open_game(owed))
     }
@@ -142,8 +174,20 @@ impl TimeRules {
     /// Whether another game may open. During the save warning of a sudden end,
     /// the open game goes on but no other one can start.
     pub fn can_start_game(&self) -> bool {
-        self.owed_unless_free(self.today())
-            .is_none_or(|owed| !self.today.left(owed).is_zero())
+        !self.is_blocked_today() && self.has_unused_time()
+    }
+
+    /// Whether clear games are blocked until the next day because the saved
+    /// data could not be trusted. This holds on the free day too.
+    pub fn is_blocked_today(&self) -> bool {
+        self.blocked == Some(self.today())
+    }
+
+    /// Blocks clear games until the next day, because the saved data could not
+    /// be trusted. A game that is already open gets a save warning first.
+    pub fn block_today(&mut self, game_is_open: bool) -> Option<Notice> {
+        self.game_open |= game_is_open;
+        self.with_save_warning(|rules| rules.blocked = Some(rules.today()))
     }
 
     /// The date of this week's free day.
@@ -274,7 +318,7 @@ impl TimeRules {
             return Err(FreeDayError::Passed);
         }
         // A day with nothing played is not used up, even with a limit of 0.
-        if new == today && !self.can_start_game() && !self.played_today().is_zero() {
+        if new == today && !self.has_unused_time() && !self.played_today().is_zero() {
             return Err(FreeDayError::TodayIsUsedUp);
         }
         Ok(self.with_save_warning(|rules| {
@@ -336,6 +380,8 @@ impl TimeRules {
         if date >= self.today() {
             return;
         }
+        // Moving the clock forward does not end a block.
+        self.blocked = self.blocked.map(|day| day.min(date));
         let keep = self.past.partition_point(|day| day.date < date);
         let mut later = self.past.split_off(keep);
         later.push(std::mem::replace(
@@ -414,6 +460,12 @@ impl TimeRules {
         .into_iter()
         .find(|(mark, _)| left_before > *mark && left <= *mark)
         .map(|(_, notice)| notice)
+    }
+
+    /// Whether today still has play that was not used, block or no block.
+    fn has_unused_time(&self) -> bool {
+        self.owed_unless_free(self.today())
+            .is_none_or(|owed| !self.today.left(owed).is_zero())
     }
 
     fn next_week(&self) -> Date {
