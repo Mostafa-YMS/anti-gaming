@@ -37,7 +37,8 @@ pub fn unsure(name: &str) -> Playing {
     Playing::Unsure([app(name)].into())
 }
 
-/// Rules with a limit of 60, set up at noon.
+/// Rules with a limit of 60, set up at noon. Friday is the free day, so the 4th,
+/// 11th, 18th and 25th have no limit unless a test changes that.
 pub fn rules_on(day: i64) -> TimeRules {
     TimeRules::new(at(day, 12, 0), cairo(), DailyLimit::MAX)
 }

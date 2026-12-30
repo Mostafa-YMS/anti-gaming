@@ -99,16 +99,80 @@ fn lowering_the_limit_never_adds_time() {
 // The free day
 
 #[test]
-fn there_is_no_free_day_until_one_is_picked_and_then_it_repeats() {
-    let mut rules = rules_on(5);
-    assert_eq!(rules.free_day(), None);
+fn friday_is_the_free_day_from_the_first_week() {
+    let mut rules = rules_on(1);
 
-    rules.pick_free_day(Weekday::Monday).unwrap();
+    assert_eq!(rules.free_day(), date(2026, 12, 4));
+    assert_eq!(left_on(&mut rules, 3), Some(60));
+    assert_eq!(left_on(&mut rules, 4), None);
+    assert_eq!(left_on(&mut rules, 5), Some(60));
+    assert_eq!(left_on(&mut rules, 11), None);
+}
 
+#[test]
+fn a_new_default_starts_next_saturday_and_stays() {
+    let mut rules = rules_on(1);
+
+    rules.set_default_free_day(Weekday::Monday);
+
+    assert_eq!(rules.default_free_day(), Weekday::Monday);
+    assert_eq!(rules.free_day(), date(2026, 12, 4));
+    assert_eq!(left_on(&mut rules, 7), None);
+    assert_eq!(left_on(&mut rules, 11), Some(60));
+    assert_eq!(left_on(&mut rules, 14), None);
+}
+
+#[test]
+fn picking_this_weeks_free_day_changes_only_this_week() {
+    let mut rules = rules_on(1);
+
+    rules.pick_free_day(Weekday::Wednesday).unwrap();
+
+    assert_eq!(left_on(&mut rules, 2), None);
+    assert_eq!(left_on(&mut rules, 4), Some(60));
+    assert_eq!(left_on(&mut rules, 9), Some(60));
+    assert_eq!(left_on(&mut rules, 11), None);
+}
+
+#[test]
+fn picking_next_weeks_free_day_changes_only_next_week() {
+    let mut rules = rules_on(1);
+
+    rules.pick_next_free_day(Weekday::Monday);
+    // The pick wins over a new default.
+    rules.set_default_free_day(Weekday::Sunday);
+
+    assert_eq!(rules.next_free_day(), date(2026, 12, 7));
+    assert_eq!(left_on(&mut rules, 4), None);
     assert_eq!(left_on(&mut rules, 6), Some(60));
     assert_eq!(left_on(&mut rules, 7), None);
-    assert_eq!(left_on(&mut rules, 14), None);
-    assert_eq!(left_on(&mut rules, 15), Some(60));
+    assert_eq!(left_on(&mut rules, 13), None);
+}
+
+#[test]
+fn next_weeks_free_day_can_be_picked_after_this_one_is_used() {
+    let mut rules = rules_on(4);
+    game(&mut rules, 4, 90);
+
+    assert_eq!(
+        rules.pick_free_day(Weekday::Friday),
+        Ok(None),
+        "it already is the free day"
+    );
+    rules.pick_next_free_day(Weekday::Saturday);
+
+    assert_eq!(left_on(&mut rules, 5), None);
+    assert_eq!(left_on(&mut rules, 11), Some(60));
+}
+
+#[test]
+fn a_day_that_has_passed_cannot_become_the_free_day() {
+    let mut rules = rules_on(1);
+
+    assert_eq!(
+        rules.pick_free_day(Weekday::Monday),
+        Err(FreeDayError::Passed)
+    );
 }
 
 #[test]
@@ -289,16 +353,16 @@ fn play_from_a_date_moved_forward_comes_off_the_next_hour() {
 
 #[test]
 fn more_than_an_hour_owed_carries_over() {
-    let mut rules = rules_on(1);
-    for day in 1..=3 {
+    let mut rules = rules_on(5);
+    for day in 5..=7 {
         game(&mut rules, day, 60);
     }
 
-    rules.check_date(at(1, 13, 0));
+    rules.check_date(at(5, 13, 0));
 
-    assert_eq!(left_on(&mut rules, 2), Some(0));
-    assert_eq!(left_on(&mut rules, 3), Some(0));
-    assert_eq!(left_on(&mut rules, 4), Some(60));
+    assert_eq!(left_on(&mut rules, 6), Some(0));
+    assert_eq!(left_on(&mut rules, 7), Some(0));
+    assert_eq!(left_on(&mut rules, 8), Some(60));
 }
 
 #[test]
@@ -325,17 +389,17 @@ fn without_a_check_a_corrected_clock_does_not_go_back_a_day() {
 
 #[test]
 fn games_owed_from_a_wrong_date_are_not_hidden_behind_an_unsure_app() {
-    let mut rules = rules_on(1);
-    play(&mut rules, 1, 300, &unsure("editor"));
-    left_on(&mut rules, 2);
-    game(&mut rules, 3, 60); // Really still the 1st.
+    let mut rules = rules_on(5);
+    play(&mut rules, 5, 300, &unsure("editor"));
+    left_on(&mut rules, 6);
+    game(&mut rules, 7, 60); // Really still the 5th.
 
-    rules.check_date(at(1, 20, 0));
+    rules.check_date(at(5, 20, 0));
 
     // One day for the unsure app, then one day for the games.
-    assert_eq!(left_on(&mut rules, 2), Some(0));
-    assert_eq!(left_on(&mut rules, 3), Some(0));
-    assert_eq!(left_on(&mut rules, 4), Some(60));
+    assert_eq!(left_on(&mut rules, 6), Some(0));
+    assert_eq!(left_on(&mut rules, 7), Some(0));
+    assert_eq!(left_on(&mut rules, 8), Some(60));
 }
 
 #[test]

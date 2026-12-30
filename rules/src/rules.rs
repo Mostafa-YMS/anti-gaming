@@ -17,6 +17,7 @@ use crate::{
     wait::Wait,
 };
 
+const FIRST_DEFAULT_FREE_DAY: Weekday = Weekday::Friday;
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const REMINDER: Duration = Duration::from_secs(30 * 60);
 const SAVE_WARNING: Duration = Duration::from_secs(5 * 60);
@@ -72,9 +73,11 @@ impl std::error::Error for FreeDayError {}
 pub struct TimeRules {
     zone: TimeZone,
     limit: DailyLimit,
-    /// The free day picked in each week, by the Saturday the week starts on.
-    /// A week without a pick uses the last one before it.
-    free_days: BTreeMap<Date, Weekday>,
+    /// Each default free day, by the Saturday it starts on. It stays until the
+    /// next one starts.
+    default_free_days: BTreeMap<Date, Weekday>,
+    /// Free days picked for one week only, by the Saturday the week starts on.
+    picked_free_days: BTreeMap<Date, Weekday>,
     /// Days with the computer on, oldest first. The last one is `today`.
     past: Vec<Day>,
     today: Day,
@@ -91,13 +94,15 @@ pub struct TimeRules {
 }
 
 impl TimeRules {
-    /// Starts the rules at setup, with no free day picked yet.
+    /// Starts the rules at setup, with Friday as the default free day.
     pub fn new(now: Timestamp, zone: TimeZone, limit: DailyLimit) -> Self {
+        let today = day_of(now, &zone);
         Self {
-            today: Day::new(day_of(now, &zone), limit),
+            today: Day::new(today, limit),
             zone,
             limit,
-            free_days: BTreeMap::new(),
+            default_free_days: [(week_of(today), FIRST_DEFAULT_FREE_DAY)].into(),
+            picked_free_days: BTreeMap::new(),
             past: Vec::new(),
             owed_at_start: Owed::default(),
             confirmed: None,
@@ -141,14 +146,26 @@ impl TimeRules {
             .is_none_or(|owed| !self.today.left(owed).is_zero())
     }
 
-    /// The date of this week's free day, if one was ever picked.
-    pub fn free_day(&self) -> Option<Date> {
+    /// The date of this week's free day.
+    pub fn free_day(&self) -> Date {
         self.free_day_in(week_of(self.today()))
+    }
+
+    /// The date of next week's free day.
+    pub fn next_free_day(&self) -> Date {
+        self.free_day_in(self.next_week())
+    }
+
+    /// The default free day from next week on.
+    pub fn default_free_day(&self) -> Weekday {
+        self.default_free_day_in(self.next_week())
     }
 
     /// Counts one short stretch of time that just ended.
     ///
-    /// - `now` is the date and time.
+    /// - `now` is the best date and time the caller has. After an online check
+    ///   that is the checked time plus uptime, because the computer's own clock
+    ///   may still be wrong.
     /// - `elapsed` comes from the computer's uptime, without sleep, so changing
     ///   the date cannot change how much was played.
     /// - `game_open` says if a clear game is open now, even in the background.
@@ -229,17 +246,28 @@ impl TimeRules {
         self.zone_change = None;
     }
 
-    /// Picks this week's free day. Later weeks repeat it.
+    /// Changes the free day of every week from next Saturday on. A week with
+    /// its own pick keeps it.
+    pub fn set_default_free_day(&mut self, weekday: Weekday) {
+        self.default_free_days.insert(self.next_week(), weekday);
+    }
+
+    /// Picks the free day of next week only.
+    pub fn pick_next_free_day(&mut self, weekday: Weekday) {
+        self.picked_free_days.insert(self.next_week(), weekday);
+    }
+
+    /// Picks the free day of this week only.
     pub fn pick_free_day(&mut self, weekday: Weekday) -> Result<Option<Notice>, FreeDayError> {
         let today = self.today();
         let week = week_of(today);
         let new = date_in_week(week, weekday);
         let old = self.free_day();
 
-        if old == Some(new) {
+        if old == new {
             return Ok(None);
         }
-        if old.is_some_and(|date| self.played_over_limit(date)) {
+        if self.played_over_limit(old) {
             return Err(FreeDayError::Locked);
         }
         if new < today {
@@ -250,7 +278,7 @@ impl TimeRules {
             return Err(FreeDayError::TodayIsUsedUp);
         }
         Ok(self.with_save_warning(|rules| {
-            rules.free_days.insert(week, weekday);
+            rules.picked_free_days.insert(week, weekday);
         }))
     }
 
@@ -388,13 +416,27 @@ impl TimeRules {
         .map(|(_, notice)| notice)
     }
 
-    fn free_day_in(&self, week: Date) -> Option<Date> {
-        let (_, weekday) = self.free_days.range(..=week).next_back()?;
-        Some(date_in_week(week, *weekday))
+    fn next_week(&self) -> Date {
+        days_after(week_of(self.today()), 7)
+    }
+
+    fn free_day_in(&self, week: Date) -> Date {
+        let picked = self.picked_free_days.get(&week).copied();
+        date_in_week(
+            week,
+            picked.unwrap_or_else(|| self.default_free_day_in(week)),
+        )
+    }
+
+    fn default_free_day_in(&self, week: Date) -> Weekday {
+        self.default_free_days
+            .range(..=week)
+            .next_back()
+            .map_or(FIRST_DEFAULT_FREE_DAY, |(_, weekday)| *weekday)
     }
 
     fn is_free(&self, date: Date) -> bool {
-        self.free_day_in(week_of(date)) == Some(date)
+        self.free_day_in(week_of(date)) == date
     }
 
     fn owed_unless_free(&self, date: Date) -> Option<Owed> {
@@ -466,9 +508,10 @@ impl TimeRules {
             self.owed_at_start = self.owed_on(first_kept);
             self.past.drain(..drop);
         }
-        if let Some(last) = self.free_days.range(..=oldest).next_back() {
-            let last = *last.0;
-            self.free_days.retain(|week, _| *week >= last);
+        self.picked_free_days.retain(|week, _| *week >= oldest);
+        // The default from before that week may still be the current one.
+        if let Some((&current, _)) = self.default_free_days.range(..=oldest).next_back() {
+            self.default_free_days.retain(|week, _| *week >= current);
         }
     }
 }

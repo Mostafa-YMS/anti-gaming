@@ -24,6 +24,8 @@ enum Step {
     },
     Lower(u32),
     FreeDay(i8),
+    NextFreeDay(i8),
+    DefaultFreeDay(i8),
     ClearApp,
 }
 
@@ -34,8 +36,14 @@ fn step(days_ahead: std::ops::RangeInclusive<i64>) -> impl Strategy<Value = Step
         2 => (1..200u64).prop_map(|minutes| Step::Unsure { minutes }),
         1 => (0..=12u32).prop_map(|steps| Step::Lower(steps * 5)),
         1 => (1..=7i8).prop_map(Step::FreeDay),
+        1 => (1..=7i8).prop_map(Step::NextFreeDay),
+        1 => (1..=7i8).prop_map(Step::DefaultFreeDay),
         1 => Just(Step::ClearApp),
     ]
+}
+
+fn to_weekday(number: i8) -> Weekday {
+    Weekday::from_monday_one_offset(number).unwrap()
 }
 
 /// Plays in one long stretch, which is much faster than minute by minute.
@@ -70,8 +78,10 @@ fn run(rules: &mut TimeRules, day: i64, step: &Step) -> u64 {
         }
         Step::FreeDay(weekday) => {
             // Many picks are refused, which is fine here.
-            let _ = rules.pick_free_day(Weekday::from_monday_one_offset(*weekday).unwrap());
+            let _ = rules.pick_free_day(to_weekday(*weekday));
         }
+        Step::NextFreeDay(weekday) => rules.pick_next_free_day(to_weekday(*weekday)),
+        Step::DefaultFreeDay(weekday) => rules.set_default_free_day(to_weekday(*weekday)),
         Step::ClearApp => rules.clear_app(&app("editor")),
     }
     0
@@ -107,6 +117,11 @@ proptest! {
         let mut games = 0;
 
         for steps in &days {
+            // The free day has no limit, so it is left out of the count.
+            if left_on(&mut rules, day).is_none() {
+                day += 1;
+                continue;
+            }
             for (minutes, days_ahead) in steps {
                 let step = Step::Game { minutes: *minutes, days_ahead: *days_ahead };
                 games += run(&mut rules, day, &step);
@@ -157,6 +172,7 @@ proptest! {
             }
             prop_assert_eq!(checked.time_left(), offline.time_left());
             prop_assert_eq!(checked.free_day(), offline.free_day());
+            prop_assert_eq!(checked.next_free_day(), offline.next_free_day());
         }
     }
 }
